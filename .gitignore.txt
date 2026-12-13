@@ -1,0 +1,4 @@
+serviceAccountKey.json
+cleaned_images/
+__pycache__/
+*.pyc
