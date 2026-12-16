@@ -84,20 +84,28 @@ def process_batch():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     session = new_session()
 
-    docs = db.collection("products").stream()
-    pending_docs = []
-    for doc in docs:
+    by_category = {}
+    for doc in db.collection("products").stream():
         data = doc.to_dict() or {}
         if data.get("image_status") != "ready" and data.get("source_image_url"):
-            pending_docs.append((doc.id, data))
+            cat = (data.get("category") or "Uncategorized").strip() or "Uncategorized"
+            by_category.setdefault(cat, []).append((doc.id, data))
+
+    pending_docs = []
+    for cat in sorted(by_category.keys()):
+        for item in by_category[cat]:
+            pending_docs.append(item)
+            if len(pending_docs) >= BATCH_LIMIT:
+                break
         if len(pending_docs) >= BATCH_LIMIT:
             break
 
-    print(f"Found {len(pending_docs)} pending products for this batch (max {BATCH_LIMIT}).")
+    print(f"Found {len(pending_docs)} pending products across categories (max {BATCH_LIMIT}).")
 
     processed = 0
     for doc_id, data in pending_docs:
         src_url = data.get("source_image_url", "")
+        cat_label = (data.get("category") or "Uncategorized").strip() or "Uncategorized"
         try:
             resp = requests.get(src_url, timeout=20)
             resp.raise_for_status()
@@ -117,9 +125,9 @@ def process_batch():
                 }
             )
             processed += 1
-            print(f"[{processed}/{len(pending_docs)}] Cleaned & updated {doc_id}")
+            print(f"[{processed}/{len(pending_docs)}] [{cat_label}] Cleaned & updated {doc_id}")
         except Exception as exc:
-            print(f"Skipped {doc_id} due to error: {exc}")
+            print(f"Skipped {doc_id} ({cat_label}) due to error: {exc}")
 
     print(f"Batch complete. Total images processed in this run: {processed}")
 
