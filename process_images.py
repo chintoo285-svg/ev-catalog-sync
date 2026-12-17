@@ -9,7 +9,7 @@ from firebase_admin import credentials, firestore
 from PIL import Image
 from rembg import new_session, remove
 
-BATCH_LIMIT = 200
+BATCH_LIMIT = 50
 OUTPUT_DIR = "cleaned_images"
 RELEASE_TAG = "catalog-images"
 
