@@ -92,9 +92,9 @@ def run_sync():
         existing_docs[doc.id] = doc.to_dict() or {}
     print("Existing Firestore products:", len(existing_docs))
 
-    soup_home = BeautifulSoup(
-        requests.get(BASE_URL, headers=HEADERS, timeout=20).text, "html.parser"
-    )
+    home_resp = requests.get(BASE_URL, headers=HEADERS, timeout=20)
+    home_resp.raise_for_status()
+    soup_home = BeautifulSoup(home_resp.text, "html.parser")
     categories = {}
     for a in soup_home.find_all("a", href=True):
         if "/category/" in a["href"]:
@@ -130,15 +130,20 @@ def run_sync():
                     "base_price": price,
                     "source_image_url": img_src,
                     "last_checked_at": now_iso,
+                    "out_of_stock": False,
+                    "stock_status": "in_stock",
                 }
 
                 if old is None:
                     payload["updated_at"] = now_iso
                     payload["image_status"] = "pending"
+                    payload["stock_qty"] = 1
                     changed += 1
                 else:
                     old_price = float(old.get("base_price") or 0)
                     old_img = old.get("source_image_url") or ""
+                    if old.get("out_of_stock") is True and old.get("stock_qty") == 0:
+                        payload["stock_qty"] = 1
                     if old_price != price or old_img != img_src:
                         payload["updated_at"] = now_iso
                         changed += 1
@@ -164,10 +169,59 @@ def run_sync():
                 break
             time.sleep(0.3)
 
+    marked_oos = 0
+    existing_supplier_count = sum(
+        1
+        for doc_id, old in existing_docs.items()
+        if not doc_id.startswith("manual_") and old.get("manual_product") is not True
+    )
+    min_ratio = float(os.environ.get("MIN_SYNC_RATIO", "0.30"))
+    scrape_looks_healthy = (
+        len(categories) > 0
+        and len(seen) > 0
+        and (
+            existing_supplier_count < 20
+            or (len(seen) / existing_supplier_count) >= min_ratio
+        )
+    )
+
+    if scrape_looks_healthy:
+        seen_doc_ids = {
+            "prod_" + hashlib.md5(k.encode()).hexdigest()[:10] for k in seen
+        }
+        for doc_id, old in existing_docs.items():
+            if doc_id.startswith("manual_") or old.get("manual_product") is True:
+                continue
+            if doc_id in seen_doc_ids:
+                continue
+            if old.get("out_of_stock") is True and old.get("stock_qty") == 0:
+                continue
+            batch.set(
+                db.collection("products").document(doc_id),
+                {
+                    "out_of_stock": True,
+                    "stock_qty": 0,
+                    "stock_status": "out_of_stock",
+                    "missing_from_supplier_at": now_iso,
+                },
+                merge=True,
+            )
+            bcount += 1
+            marked_oos += 1
+            if bcount == 400:
+                batch.commit()
+                batch, bcount = db.batch(), 0
+    else:
+        print(
+            f"Skipping out-of-stock sweep: categories={len(categories)}, "
+            f"seen={len(seen)}, existing_supplier={existing_supplier_count}"
+        )
+
     if bcount > 0:
         batch.commit()
     print(
-        f"Sync complete. Scanned: {synced}, New/Updated: {changed}, Price drops: {price_drops}"
+        f"Sync complete. Scanned: {synced}, New/Updated: {changed}, "
+        f"Price drops: {price_drops}, Marked out of stock: {marked_oos}"
     )
 
 
