@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import time
 from datetime import datetime, timezone
 
 import firebase_admin
@@ -65,7 +66,7 @@ def make_white_product_image(raw_bytes: bytes, session) -> bytes:
     white_bg.paste(fg, (offset_x, offset_y), fg)
 
     out_buf = io.BytesIO()
-    white_bg.convert("RGB").save(out_buf, format="JPEG", quality=90)
+    white_bg.convert("RGB").save(out_buf, format="JPEG", quality=82, optimize=True)
     return out_buf.getvalue()
 
 
@@ -89,14 +90,32 @@ def _get_or_create_release(headers: dict, repo: str) -> dict:
 def _delete_existing_asset_if_present(
     headers: dict, repo: str, release_id: int, filename: str
 ) -> None:
-    assets_url = f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100"
-    r = requests.get(assets_url, headers=headers, timeout=20)
-    if r.status_code != 200:
-        return
-    for asset in r.json():
-        if asset.get("name") == filename and asset.get("id"):
-            del_url = f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}"
-            requests.delete(del_url, headers=headers, timeout=20)
+    page = 1
+    deleted_any = False
+    while True:
+        assets_url = (
+            f"https://api.github.com/repos/{repo}/releases/{release_id}/assets"
+            f"?per_page=100&page={page}"
+        )
+        r = requests.get(assets_url, headers=headers, timeout=20)
+        if r.status_code != 200:
+            break
+        assets = r.json()
+        if not assets:
+            break
+        for asset in assets:
+            if asset.get("name") == filename and asset.get("id"):
+                del_url = (
+                    f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}"
+                )
+                d = requests.delete(del_url, headers=headers, timeout=20)
+                if d.status_code in (200, 204):
+                    deleted_any = True
+        if len(assets) < 100:
+            break
+        page += 1
+    if deleted_any:
+        time.sleep(1.0)
 
 
 def upload_to_github_release(local_path: str, filename: str) -> str:
@@ -115,13 +134,28 @@ def upload_to_github_release(local_path: str, filename: str) -> str:
 
     upload_base = release_data["upload_url"].split("{")[0]
     with open(local_path, "rb") as f:
+        payload = f.read()
+
+    up = requests.post(
+        f"{upload_base}?name={filename}",
+        headers={**headers, "Content-Type": "image/jpeg"},
+        data=payload,
+        timeout=30,
+    )
+    if up.status_code == 422:
+        # Retry once after a short delay in case GitHub was still finishing asset deletion.
+        time.sleep(2.0)
+        _delete_existing_asset_if_present(headers, repo, release_id, filename)
         up = requests.post(
             f"{upload_base}?name={filename}",
             headers={**headers, "Content-Type": "image/jpeg"},
-            data=f.read(),
+            data=payload,
             timeout=30,
         )
-    up.raise_for_status()
+    if not up.ok:
+        raise RuntimeError(
+            f"GitHub release upload failed ({up.status_code}) for {filename}: {up.text[:400]}"
+        )
     return up.json()["browser_download_url"]
 
 
@@ -130,7 +164,15 @@ def process_batch():
     session = new_session()
 
     by_category = {}
-    for doc in db.collection("products").stream():
+    # Query only documents that have image_status == "pending" to avoid scanning the full catalog.
+    candidate_docs = list(
+        db.collection("products").where("image_status", "==", "pending").stream()
+    )
+    # Fallback: include docs missing image_status if they have source_image_url and no image_url.
+    if not candidate_docs:
+        candidate_docs = list(db.collection("products").stream())
+
+    for doc in candidate_docs:
         data = doc.to_dict() or {}
         src_url = str(data.get("source_image_url") or "").strip()
         if not src_url:
