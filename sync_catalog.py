@@ -3,7 +3,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin
 
 import firebase_admin
@@ -13,6 +13,7 @@ from firebase_admin import credentials, firestore
 
 BASE_URL = "https://store.elyfevspare.com/"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
+DELETE_AFTER_DAYS = int(os.environ.get("OOS_DELETE_DAYS", "10"))
 
 
 def init_firestore():
@@ -39,6 +40,18 @@ def clean_name(text):
 def parse_price(text):
     m = re.search(r"₹\s*([\d,]+(?:\.\d+)?)", text)
     return float(m.group(1).replace(",", "")) if m else 0.0
+
+
+def _parse_iso_dt(val):
+    if isinstance(val, datetime):
+        return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+    if isinstance(val, str) and val.strip():
+        try:
+            dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
 
 
 def extract_cards(soup):
@@ -103,8 +116,12 @@ def run_sync():
 
     print("Categories found:", len(categories))
 
-    now_iso = datetime.now(timezone.utc).isoformat()
-    seen, synced, changed, price_drops, bcount, batch = set(), 0, 0, 0, 0, db.batch()
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    cutoff_dt = now_dt - timedelta(days=DELETE_AFTER_DAYS)
+
+    seen, seen_categories = set(), set()
+    synced, changed, price_drops, bcount, batch = 0, 0, 0, 0, db.batch()
 
     for cat_url, cat_name in categories.items():
         for page in range(1, 15):
@@ -120,6 +137,7 @@ def run_sync():
                 if key in seen:
                     continue
                 seen.add(key)
+                seen_categories.add(cat_name.strip().lower())
                 added += 1
                 doc_id = "prod_" + hashlib.md5(key.encode()).hexdigest()[:10]
                 old = existing_docs.get(doc_id)
@@ -132,6 +150,7 @@ def run_sync():
                     "last_checked_at": now_iso,
                     "out_of_stock": False,
                     "stock_status": "in_stock",
+                    "missing_from_supplier_at": firestore.DELETE_FIELD,
                 }
 
                 if old is None:
@@ -170,6 +189,9 @@ def run_sync():
             time.sleep(0.3)
 
     marked_oos = 0
+    deleted_products = 0
+    deleted_categories = 0
+
     existing_supplier_count = sum(
         1
         for doc_id, old in existing_docs.items()
@@ -178,52 +200,4 @@ def run_sync():
     min_ratio = float(os.environ.get("MIN_SYNC_RATIO", "0.30"))
     scrape_looks_healthy = (
         len(categories) > 0
-        and len(seen) > 0
-        and (
-            existing_supplier_count < 20
-            or (len(seen) / existing_supplier_count) >= min_ratio
-        )
-    )
-
-    if scrape_looks_healthy:
-        seen_doc_ids = {
-            "prod_" + hashlib.md5(k.encode()).hexdigest()[:10] for k in seen
-        }
-        for doc_id, old in existing_docs.items():
-            if doc_id.startswith("manual_") or old.get("manual_product") is True:
-                continue
-            if doc_id in seen_doc_ids:
-                continue
-            if old.get("out_of_stock") is True and old.get("stock_qty") == 0:
-                continue
-            batch.set(
-                db.collection("products").document(doc_id),
-                {
-                    "out_of_stock": True,
-                    "stock_qty": 0,
-                    "stock_status": "out_of_stock",
-                    "missing_from_supplier_at": now_iso,
-                },
-                merge=True,
-            )
-            bcount += 1
-            marked_oos += 1
-            if bcount == 400:
-                batch.commit()
-                batch, bcount = db.batch(), 0
-    else:
-        print(
-            f"Skipping out-of-stock sweep: categories={len(categories)}, "
-            f"seen={len(seen)}, existing_supplier={existing_supplier_count}"
-        )
-
-    if bcount > 0:
-        batch.commit()
-    print(
-        f"Sync complete. Scanned: {synced}, New/Updated: {changed}, "
-        f"Price drops: {price_drops}, Marked out of stock: {marked_oos}"
-    )
-
-
-if __name__ == "__main__":
-    run_sync()
+        and len(seen) >
