@@ -198,6 +198,7 @@ def run_sync():
         if not doc_id.startswith("manual_") and old.get("manual_product") is not True
     )
     min_ratio = float(os.environ.get("MIN_SYNC_RATIO", "0.30"))
-    scrape_looks_healthy = (
-        len(categories) > 0
-        and len(seen) >
+   scrape_looks_healthy = (
+    len(products) > 0
+    and not has_captcha
+)
