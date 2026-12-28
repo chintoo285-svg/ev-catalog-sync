@@ -13,7 +13,11 @@ from rembg import new_session, remove
 BATCH_LIMIT = int(os.environ.get("IMAGE_BATCH_LIMIT", "50"))
 MAX_RETRIES = int(os.environ.get("IMAGE_MAX_RETRIES", "3"))
 OUTPUT_DIR = "cleaned_images"
-RELEASE_TAG = "catalog-images"
+RELEASE_TAG = os.environ.get("RELEASE_TAG", "catalog-images")
+RELEASE_TAG_PREFIX = os.environ.get("RELEASE_TAG_PREFIX", RELEASE_TAG)
+MAX_ASSETS_PER_RELEASE = int(os.environ.get("MAX_ASSETS_PER_RELEASE", "950"))
+MAX_RELEASE_BUCKETS = int(os.environ.get("MAX_RELEASE_BUCKETS", "50"))
+
 FETCH_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -70,16 +74,36 @@ def make_white_product_image(raw_bytes: bytes, session) -> bytes:
     return out_buf.getvalue()
 
 
-def _get_or_create_release(headers: dict, repo: str) -> dict:
-    rel_url = f"https://api.github.com/repos/{repo}/releases/tags/{RELEASE_TAG}"
+def _gh_headers(token: str, content_type: str | None = None) -> dict:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    return headers
+
+
+def _candidate_release_tags() -> list[str]:
+    tags = [RELEASE_TAG_PREFIX]
+    for i in range(2, MAX_RELEASE_BUCKETS + 1):
+        tags.append(f"{RELEASE_TAG_PREFIX}-{i}")
+    return tags
+
+
+def _get_or_create_release(headers: dict, repo: str, tag: str) -> dict:
+    rel_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
     r = requests.get(rel_url, headers=headers, timeout=20)
     if r.status_code == 404:
         r = requests.post(
             f"https://api.github.com/repos/{repo}/releases",
             headers=headers,
             json={
-                "tag_name": RELEASE_TAG,
-                "name": "Catalog Product Images",
+                "tag_name": tag,
+                "name": f"Catalog Product Images ({tag})",
+                "draft": False,
+                "prerelease": False,
             },
             timeout=20,
         )
@@ -87,11 +111,9 @@ def _get_or_create_release(headers: dict, repo: str) -> dict:
     return r.json()
 
 
-def _delete_existing_asset_if_present(
-    headers: dict, repo: str, release_id: int, filename: str
-) -> None:
+def _list_release_assets(headers: dict, repo: str, release_id: int) -> list[dict]:
+    assets = []
     page = 1
-    deleted_any = False
     while True:
         assets_url = (
             f"https://api.github.com/repos/{repo}/releases/{release_id}/assets"
@@ -100,37 +122,80 @@ def _delete_existing_asset_if_present(
         r = requests.get(assets_url, headers=headers, timeout=20)
         if r.status_code != 200:
             break
-        assets = r.json()
-        if not assets:
+        batch = r.json()
+        if not batch:
             break
-        for asset in assets:
-            if asset.get("name") == filename and asset.get("id"):
-                del_url = (
-                    f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}"
-                )
-                d = requests.delete(del_url, headers=headers, timeout=20)
-                if d.status_code in (200, 204):
-                    deleted_any = True
-        if len(assets) < 100:
+        assets.extend(batch)
+        if len(batch) < 100:
             break
         page += 1
-    if deleted_any:
+    return assets
+
+
+def _delete_asset(headers: dict, repo: str, asset_id: int) -> None:
+    del_url = f"https://api.github.com/repos/{repo}/releases/assets/{asset_id}"
+    d = requests.delete(del_url, headers=headers, timeout=20)
+    if d.status_code in (200, 204):
         time.sleep(1.0)
 
 
-def upload_to_github_release(local_path: str, filename: str) -> str:
+def _select_release_for_upload(
+    headers: dict,
+    repo: str,
+    filename: str,
+    release_cache: dict,
+) -> tuple[dict, dict | None]:
+    """
+    Returns (release_data, existing_asset_or_None).
+    1. If `filename` already exists in any bucket, return that bucket + asset so we replace in place.
+    2. Otherwise, pick the first bucket under MAX_ASSETS_PER_RELEASE (creating it if needed).
+    """
+    first_open_release = None
+
+    for tag in _candidate_release_tags():
+        if tag not in release_cache:
+            rel = _get_or_create_release(headers, repo, tag)
+            assets = _list_release_assets(headers, repo, rel["id"])
+            release_cache[tag] = {
+                "release": rel,
+                "assets": {a["name"]: a for a in assets if a.get("name")},
+            }
+
+        entry = release_cache[tag]
+        if filename in entry["assets"]:
+            return entry["release"], entry["assets"][filename]
+
+        if first_open_release is None and len(entry["assets"]) < MAX_ASSETS_PER_RELEASE:
+            first_open_release = entry["release"]
+            return first_open_release, None
+
+    raise RuntimeError(
+        f"All release buckets up to {RELEASE_TAG_PREFIX}-{MAX_RELEASE_BUCKETS} "
+        f"reached {MAX_ASSETS_PER_RELEASE} assets."
+    )
+
+
+def upload_to_github_release(
+    local_path: str, filename: str, release_cache: dict | None = None
+) -> str:
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     if not token or not repo:
         return local_path
 
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-    }
-    release_data = _get_or_create_release(headers, repo)
+    if release_cache is None:
+        release_cache = {}
+
+    headers = _gh_headers(token)
+    release_data, existing_asset = _select_release_for_upload(
+        headers, repo, filename, release_cache
+    )
+    tag = release_data["tag_name"]
     release_id = release_data["id"]
-    _delete_existing_asset_if_present(headers, repo, release_id, filename)
+
+    if existing_asset and existing_asset.get("id"):
+        _delete_asset(headers, repo, existing_asset["id"])
+        release_cache.get(tag, {}).get("assets", {}).pop(filename, None)
 
     upload_base = release_data["upload_url"].split("{")[0]
     with open(local_path, "rb") as f:
@@ -138,37 +203,51 @@ def upload_to_github_release(local_path: str, filename: str) -> str:
 
     up = requests.post(
         f"{upload_base}?name={filename}",
-        headers={**headers, "Content-Type": "image/jpeg"},
+        headers=_gh_headers(token, "image/jpeg"),
         data=payload,
         timeout=30,
     )
     if up.status_code == 422:
-        # Retry once after a short delay in case GitHub was still finishing asset deletion.
         time.sleep(2.0)
-        _delete_existing_asset_if_present(headers, repo, release_id, filename)
+        # Re-check in case another asset was created or a bucket hit the cap concurrently.
+        release_cache.pop(tag, None)
+        release_data, existing_asset = _select_release_for_upload(
+            headers, repo, filename, release_cache
+        )
+        tag = release_data["tag_name"]
+        release_id = release_data["id"]
+        if existing_asset and existing_asset.get("id"):
+            _delete_asset(headers, repo, existing_asset["id"])
+            release_cache.get(tag, {}).get("assets", {}).pop(filename, None)
+        upload_base = release_data["upload_url"].split("{")[0]
         up = requests.post(
             f"{upload_base}?name={filename}",
-            headers={**headers, "Content-Type": "image/jpeg"},
+            headers=_gh_headers(token, "image/jpeg"),
             data=payload,
             timeout=30,
         )
+
     if not up.ok:
         raise RuntimeError(
-            f"GitHub release upload failed ({up.status_code}) for {filename}: {up.text[:400]}"
+            f"GitHub release upload failed ({up.status_code}) for {filename} "
+            f"on {tag}: {up.text[:400]}"
         )
-    return up.json()["browser_download_url"]
+
+    uploaded_asset = up.json()
+    if tag in release_cache:
+        release_cache[tag]["assets"][filename] = uploaded_asset
+    return uploaded_asset["browser_download_url"]
 
 
 def process_batch():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     session = new_session()
+    release_cache = {}
 
     by_category = {}
-    # Query only documents that have image_status == "pending" to avoid scanning the full catalog.
     candidate_docs = list(
         db.collection("products").where("image_status", "==", "pending").stream()
     )
-    # Fallback: include docs missing image_status if they have source_image_url and no image_url.
     if not candidate_docs:
         candidate_docs = list(db.collection("products").stream())
 
@@ -217,7 +296,7 @@ def process_batch():
             with open(local_path, "wb") as f:
                 f.write(clean_jpg)
 
-            image_url = upload_to_github_release(local_path, filename)
+            image_url = upload_to_github_release(local_path, filename, release_cache)
             db.collection("products").document(doc_id).set(
                 {
                     "image_url": image_url,
