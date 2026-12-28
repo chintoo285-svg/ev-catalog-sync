@@ -107,7 +107,11 @@ def run_sync():
 
     home_resp = requests.get(BASE_URL, headers=HEADERS, timeout=20)
     home_resp.raise_for_status()
-    soup_home = BeautifulSoup(home_resp.text, "html.parser")
+    home_html = home_resp.text
+    has_captcha = bool(
+        re.search(r"captcha|cf-browser-verification|challenge-platform", home_html, re.I)
+    )
+    soup_home = BeautifulSoup(home_html, "html.parser")
     categories = {}
     for a in soup_home.find_all("a", href=True):
         if "/category/" in a["href"]:
@@ -120,7 +124,7 @@ def run_sync():
     now_iso = now_dt.isoformat()
     cutoff_dt = now_dt - timedelta(days=DELETE_AFTER_DAYS)
 
-    seen, seen_categories = set(), set()
+    seen, seen_categories, products = set(), set(), []
     synced, changed, price_drops, bcount, batch = 0, 0, 0, 0, db.batch()
 
     for cat_url, cat_name in categories.items():
@@ -129,6 +133,8 @@ def run_sync():
             r = requests.get(url, headers=HEADERS, timeout=20)
             if r.status_code != 200:
                 break
+            if re.search(r"captcha|challenge-platform", r.text, re.I):
+                has_captcha = True
             added = 0
             for name, price, img_src in extract_cards(
                 BeautifulSoup(r.text, "html.parser")
@@ -140,6 +146,7 @@ def run_sync():
                 seen_categories.add(cat_name.strip().lower())
                 added += 1
                 doc_id = "prod_" + hashlib.md5(key.encode()).hexdigest()[:10]
+                products.append((doc_id, name, cat_name, price, img_src))
                 old = existing_docs.get(doc_id)
 
                 payload = {
@@ -188,6 +195,9 @@ def run_sync():
                 break
             time.sleep(0.3)
 
+    if bcount > 0:
+        batch.commit()
+
     marked_oos = 0
     deleted_products = 0
     deleted_categories = 0
@@ -198,7 +208,64 @@ def run_sync():
         if not doc_id.startswith("manual_") and old.get("manual_product") is not True
     )
     min_ratio = float(os.environ.get("MIN_SYNC_RATIO", "0.30"))
-   scrape_looks_healthy = (
-    len(products) > 0
-    and not has_captcha
-)
+    scrape_looks_healthy = (
+        len(products) > 0
+        and not has_captcha
+        and (
+            existing_supplier_count == 0
+            or (len(seen) / existing_supplier_count) >= min_ratio
+        )
+    )
+
+    if scrape_looks_healthy:
+        oos_batch, oos_bcount = db.batch(), 0
+        for doc_id, old in existing_docs.items():
+            if doc_id.startswith("manual_") or old.get("manual_product") is True:
+                continue
+            if doc_id in {p[0] for p in products}:
+                continue
+            missing_since = _parse_iso_dt(old.get("missing_from_supplier_at"))
+            if missing_since is None:
+                missing_since = now_dt
+            if (now_dt - missing_since) >= timedelta(days=DELETE_AFTER_DAYS):
+                oos_batch.delete(db.collection("products").document(doc_id))
+                deleted_products += 1
+            else:
+                oos_batch.set(
+                    db.collection("products").document(doc_id),
+                    {
+                        "out_of_stock": True,
+                        "stock_status": "out_of_stock",
+                        "stock_qty": 0,
+                        "missing_from_supplier_at": missing_since.isoformat(),
+                        "last_checked_at": now_iso,
+                    },
+                    merge=True,
+                )
+                marked_oos += 1
+            oos_bcount += 1
+            if oos_bcount == 400:
+                oos_batch.commit()
+                oos_batch, oos_bcount = db.batch(), 0
+        if oos_bcount > 0:
+            oos_batch.commit()
+
+        for cat_doc in db.collection("categories").stream():
+            cat_name = (cat_doc.to_dict() or {}).get("name", "").strip().lower()
+            if cat_name and cat_name not in seen_categories:
+                db.collection("categories").document(cat_doc.id).delete()
+                deleted_categories += 1
+    else:
+        print(
+            f"Skipping OOS/delete guard: healthy={scrape_looks_healthy}, "
+            f"scraped={len(seen)}, existing_supplier={existing_supplier_count}, min_ratio={min_ratio}"
+        )
+
+    print(
+        f"Sync complete: synced={synced}, changed={changed}, price_drops={price_drops}, "
+        f"marked_oos={marked_oos}, deleted_products={deleted_products}, deleted_categories={deleted_categories}"
+    )
+
+
+if __name__ == "__main__":
+    run_sync()
